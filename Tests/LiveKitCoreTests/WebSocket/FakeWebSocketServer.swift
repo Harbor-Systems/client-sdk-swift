@@ -100,9 +100,34 @@ final class FakeWebSocketServer: Sendable {
 
     /// `port` is any free one unless a test needs a fixed one, such as a scheme's default. A fixed port is reused at once
     /// after an earlier run's connections, but not while another listener holds it.
-    init(_ behavior: Behavior, port: NWEndpoint.Port = .any) throws {
+    /// Serve TLS with `identity`; with `requireClientCertificate`, the handshake fails unless the client presents one,
+    /// and ``clientCertificatePresented`` records that it did.
+    struct TLS: @unchecked Sendable { // SecIdentity is immutable
+        let identity: SecIdentity
+        var requireClientCertificate = false
+    }
+
+    let tls: TLS?
+    let clientCertificatePresented = StateSync(false)
+
+    init(_ behavior: Behavior, port: NWEndpoint.Port = .any, tls: TLS? = nil) throws {
         self.behavior = behavior
-        let parameters = NWParameters.tcp
+        self.tls = tls
+        let parameters: NWParameters
+        if let tls, let identity = sec_identity_create(tls.identity) {
+            let options = NWProtocolTLS.Options()
+            sec_protocol_options_set_local_identity(options.securityProtocolOptions, identity)
+            if tls.requireClientCertificate {
+                sec_protocol_options_set_peer_authentication_required(options.securityProtocolOptions, true)
+                sec_protocol_options_set_verify_block(options.securityProtocolOptions, { [clientCertificatePresented] _, _, complete in
+                    clientCertificatePresented.mutate { $0 = true }
+                    complete(true)
+                }, Self.queue)
+            }
+            parameters = NWParameters(tls: options)
+        } else {
+            parameters = NWParameters.tcp
+        }
         parameters.allowLocalEndpointReuse = port != .any
         listener = try NWListener(using: parameters, on: port)
         listener.stateUpdateHandler = { [ready, listener] state in
@@ -132,7 +157,7 @@ final class FakeWebSocketServer: Sendable {
     /// `host` as it goes in a URL: an IPv6 address in brackets.
     func url(host: String = "127.0.0.1") async throws -> URL {
         let port = try await ready.wait()
-        return try #require(URL(string: "ws://\(host):\(port)/rtc"))
+        return try #require(URL(string: "\(tls == nil ? "ws" : "wss")://\(host):\(port)/rtc"))
     }
 
     /// Starts reading the client's frames, answers its close frame, and reads on until the client drops TCP.
