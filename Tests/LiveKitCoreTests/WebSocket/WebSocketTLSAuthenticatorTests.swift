@@ -86,12 +86,12 @@ struct WebSocketTLSAuthenticatorTests {
     }
 
     @Test func theAuthenticatorsIdentityAnswersAClientCertificateRequest() async throws {
-        let authenticator = RecordingAuthenticator(trusts: true, identity: TLSClientIdentity(identity: try Self.identity(Self.clientP12)))
+        let authenticator = try RecordingAuthenticator(trusts: true, identity: TLSClientIdentity(identity: Self.identity(Self.clientP12)))
         LiveKitSDK.setTLSAuthenticator(authenticator)
         defer { LiveKitSDK.setTLSAuthenticator(nil) }
         let server = try FakeWebSocketServer(
             .idle,
-            tls: .init(identity: Self.identity(Self.serverP12), requireClientCertificate: true)
+            tls: .init(identity: Self.identity(Self.serverP12), requireClientCertificate: true),
         )
         defer { server.cancel() }
         let url = try await server.url()
@@ -106,6 +106,57 @@ struct WebSocketTLSAuthenticatorTests {
     }
 
     // MARK: - Identities
+
+    final class SuspendingAuthenticator: TLSAuthenticator, @unchecked Sendable {
+        let started = AsyncCompleter<Void>(label: "SuspendingAuthenticator.started", defaultTimeout: 5)
+        let cancelled = StateSync(false)
+        private let waiting = StateSync<CheckedContinuation<Void, Never>?>(nil)
+
+        func evaluate(serverTrust _: SecTrust, host _: String) async -> Bool {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    waiting.mutate { $0 = continuation }
+                    started.resume(returning: ())
+                }
+            } onCancel: {
+                cancelled.mutate { $0 = true }
+                waiting.mutate { continuation in
+                    continuation?.resume()
+                    continuation = nil
+                }
+            }
+            return false
+        }
+
+        func clientIdentity(host _: String) async -> TLSClientIdentity? { nil }
+    }
+
+    /// A handshake abandoned mid-evaluation (the socket's timeout here) cancels the evaluation, and nothing keeps
+    /// the authenticator once the app clears it.
+    @Test func anAbandonedHandshakeCancelsItsEvaluationAndReleasesTheAuthenticator() async throws {
+        let server = try FakeWebSocketServer(.idle, tls: .init(identity: Self.identity(Self.serverP12)))
+        defer { server.cancel() }
+        let url = try await server.url()
+        weak var released: SuspendingAuthenticator?
+        do {
+            let authenticator = SuspendingAuthenticator()
+            released = authenticator
+            LiveKitSDK.setTLSAuthenticator(authenticator)
+            await #expect(throws: (any Error).self) {
+                try await LiveKit.WebSocket(url: url, headers: [], timeoutInterval: 0.2)
+            }
+            try await authenticator.started.wait()
+            LiveKitSDK.setTLSAuthenticator(nil)
+            for _ in 0 ..< 100 where !authenticator.cancelled.copy() {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            #expect(authenticator.cancelled.copy())
+        }
+        for _ in 0 ..< 100 where released != nil {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(released == nil)
+    }
 
     /// Self-signed P-256 identities for 127.0.0.1 and a test client, password "livekit".
     static let serverP12 = "MIIDegIBAzCCAzgGCSqGSIb3DQEHAaCCAykEggMlMIIDITCCAhcGCSqGSIb3DQEHBqCCAggwggIEAgEAMIIB/QYJKoZIhvcNAQcBMBwGCiqGSIb3DQEMAQMwDgQIyTTdy/aGkzcCAggAgIIB0EOIgBYpV/Z3f6zh/BY5fLbWqozRsl0qu9gzlcjIQJGNPB+EyuFejcJDwxfaO8A2VC9ALzru5lbwMHL4kdK/u2XlshWpZbd6Sq9jubPOejNmX9O0QyeOycdq/5Lm/lzHv/aMBYELuxhvhFrJUxnvXGxKy/LQbkM35eL4nGQZVs80c3ozk8m+G9C+JEQ1ALF6Mtfwq9aifTOqePhEeHbRPbmxx+KYvR5wPtn5zLBtDRUqnctk0VRDGY83LkTSBDEfbyhyyYSzd8r6RF6UqqBAr66Z+2FVCRDCfAYDTTg0oJjroe5YJXq290ubGBJJ7Z+dbfjlHGgpcgGrx7SNRKXGJkMlCBI1Upm5L5NzRa1QjSsFWCKY/wGVtFjWgHNkZAF/sj91A1QDjAau+/pmjIkR8/K1NwkxWKruIk6AQp60MtI9BMdS9LsSlukzu9DQGFEGXk1wLhr53UswS2UskrlGvu9pvQxnRk1+WqZjyiCJjOvPfdfF7TFK8UoFgV48Nqe9qNd9kxamRr0PvI1L9P7V/ycSz4i2p5BOns4dTKMuYCpdLcaemLubOW3arBaz7rd7/cvY5UFeGRT7VVWVgMiIMLiga2jiP+5GacZDMEFo4VH2MIIBAgYJKoZIhvcNAQcBoIH0BIHxMIHuMIHrBgsqhkiG9w0BDAoBAqCBtDCBsTAcBgoqhkiG9w0BDAEDMA4ECOaxCbiI5+cPAgIIAASBkMbBPVCAhxszPX2nqjnorp08yY/oCijfKgkW2dibmL5mHwE7qH3GahPkf7X/WMl/11Ho3t7jZysowB0DB8pgRO1MSiehyvO5drPetUTgZtdvNgQp7bZ9Y87EO3nzCNadgDvKX3vq9bMk8Kp0GhTkqmjUgHbArh4EHi2wgI1LDMX6pyx/5IsR/kDSb7fvHaKU+TElMCMGCSqGSIb3DQEJFTEWBBQgjjUsbMIuyl0ququRkM5aEjRsyTA5MCEwCQYFKw4DAhoFAAQUdW14nsqXvflkCVrAHsyYW3m4QcsEEO9xnlMvxOrZ2dBB0TSUfyQCAggA"

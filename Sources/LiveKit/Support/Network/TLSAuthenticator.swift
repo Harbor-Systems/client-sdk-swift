@@ -59,16 +59,20 @@ private let tlsAuthenticatorState = StateSync<(any TLSAuthenticator)?>(nil)
 
 extension TLSAuthenticator {
     /// Routes the handshake's trust decision and client-certificate request for `host` to this authenticator.
-    func install(on options: sec_protocol_options_t, host: String, queue: DispatchQueue) {
+    func install(on options: sec_protocol_options_t, host: String, queue: DispatchQueue, handshakes: TLSHandshakes) {
+        handshakes.adopt(self)
         sec_protocol_options_set_verify_block(options, { _, trust, complete in
-            let handshake = Unchecked((trust: sec_trust_copy_ref(trust).takeRetainedValue(), complete: complete))
-            Task { handshake.value.complete(await self.evaluate(serverTrust: handshake.value.trust, host: host)) }
+            let trust = Unchecked(sec_trust_copy_ref(trust).takeRetainedValue())
+            let complete = AnswerOnce(complete)
+            handshakes.run(abandon: { complete(false) }) { authenticator in
+                await complete(authenticator.evaluate(serverTrust: trust.value, host: host))
+            }
         }, queue)
         sec_protocol_options_set_challenge_block(options, { _, complete in
-            let complete = Unchecked(complete)
-            Task {
-                let client = await self.clientIdentity(host: host)
-                complete.value(client.flatMap { client in
+            let complete = AnswerOnce(complete)
+            handshakes.run(abandon: { complete(nil) }) { authenticator in
+                let client = await authenticator.clientIdentity(host: host)
+                complete(client.flatMap { client in
                     client.certificates.isEmpty
                         ? sec_identity_create(client.identity)
                         : sec_identity_create_with_certificates(client.identity, client.certificates as CFArray)
@@ -110,6 +114,71 @@ final class TLSAuthenticatorSessionDelegate: NSObject, URLSessionTaskDelegate, S
 
 /// Network.framework hands its handshake callbacks a trust and a completion block that it calls from one queue; they
 /// cross into the authenticator's `Task` once and are used once.
+/// The authenticator's tasks for one connection's handshake. The connection ends them when it no longer needs them:
+/// handshake done, failed, timed out or abandoned. Ending cancels each task still running, answers its handshake
+/// callback with a refusal, and lets the authenticator go; a task asked for after the end is not started at all.
+final class TLSHandshakes: Sendable {
+    private struct Pending {
+        let task: AnyTaskCancellable
+        let abandon: @Sendable () -> Void
+    }
+
+    private struct State {
+        var authenticator: (any TLSAuthenticator)?
+        var pending: [UUID: Pending] = [:]
+    }
+
+    private let state = StateSync(State())
+
+    func adopt(_ authenticator: any TLSAuthenticator) {
+        state.mutate { $0.authenticator = authenticator }
+    }
+
+    func run(abandon: @escaping @Sendable () -> Void, _ work: @escaping @Sendable (any TLSAuthenticator) async -> Void) {
+        let id = UUID()
+        let started = state.mutate { state -> Bool in
+            guard let authenticator = state.authenticator else { return false }
+            state.pending[id] = Pending(task: AnyTaskCancellable(Task { [state = self.state] in
+                await work(authenticator)
+                state.mutate { $0.pending[id] = nil }
+            }), abandon: abandon)
+            return true
+        }
+        if !started { abandon() }
+    }
+
+    func end() {
+        let pending = state.mutate { state in
+            state.authenticator = nil
+            defer { state.pending = [:] }
+            return Array(state.pending.values)
+        }
+        for entry in pending {
+            entry.task.cancel()
+            entry.abandon()
+        }
+    }
+}
+
+/// A handshake callback's completion block, called once: by the authenticator's answer or by the connection's end,
+/// whichever comes first.
+private final class AnswerOnce<Answer>: @unchecked Sendable { // Network.framework's blocks may be called from any thread.
+    private let complete: StateSync<((Answer) -> Void)?>
+
+    init(_ complete: @escaping (Answer) -> Void) {
+        self.complete = StateSync(complete)
+    }
+
+    func callAsFunction(_ answer: Answer) {
+        let complete = complete.mutate { complete in
+            defer { complete = nil }
+            return complete
+        }
+        complete?(answer)
+    }
+}
+
+/// Network.framework hands its verify block a trust that crosses into the authenticator's task once.
 private struct Unchecked<Value>: @unchecked Sendable {
     let value: Value
     init(_ value: Value) { self.value = value }
